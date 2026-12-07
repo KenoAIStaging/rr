@@ -1830,6 +1830,8 @@ set(TESTS_WITH_PROGRAM
   sigprocmask_rr_sigs_nondefault
   simple
   x86/singlestep_pushf
+  split_exec
+  split_exec_kill
   stack_growth
   step_into_lib
   step_thread

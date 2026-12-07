@@ -1294,10 +1294,14 @@ string real_path(const string& path) {
   return path;
 }
 
-static string read_exe_dir() {
+string rr_exe_path() {
   KernelMapping km =
-      AddressSpace::read_local_kernel_mapping((uint8_t*)&read_exe_dir);
-  string exe_path = km.fsname();
+      AddressSpace::read_local_kernel_mapping((uint8_t*)&rr_exe_path);
+  return km.fsname();
+}
+
+static string read_exe_dir() {
+  string exe_path = rr_exe_path();
   int end = exe_path.length();
   // Chop off the filename
   while (end > 0 && exe_path[end - 1] != '/') {

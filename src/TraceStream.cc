@@ -124,7 +124,19 @@ static string default_rr_trace_dir() {
   return cached_dir;
 }
 
+static string& trace_save_dir_override() {
+  static string dir;
+  return dir;
+}
+
+void set_trace_save_dir(const string& dir) {
+  trace_save_dir_override() = dir;
+}
+
 string trace_save_dir() {
+  if (!trace_save_dir_override().empty()) {
+    return trace_save_dir_override();
+  }
   const char* output_dir = getenv("_RR_TRACE_DIR");
   return output_dir ? output_dir : default_rr_trace_dir();
 }

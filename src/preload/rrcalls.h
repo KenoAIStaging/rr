@@ -277,3 +277,42 @@ enum rrcall_kill_point {
 
   RRCALL_KILL_NUM_POINTS
 };
+/**
+ * Requests that rr split the calling process off into a recording of its own.
+ * Use as
+ *
+ *   syscall(SYS_rrcall_split_exec, path, argv, envp, 0, 0, 0)
+ *
+ * This works like execve(path, argv, envp), except that a new rr process
+ * records the new program, into a new trace. That recording runs separately
+ * from the current one, in parallel with it (each rr recording runs its
+ * tracees on one core at a time). It uses the same recording options (e.g.
+ * --chaos, --no-syscall-buffer or masked CPUID features). The new trace goes
+ * in the directory containing the current trace, named after `path` as usual,
+ * but rr doesn't update the latest-trace link for it.
+ *
+ * In the current recording, the calling process then looks as if it had
+ * detached (see SYS_rrcall_detach_teleport): its parent sees the exit status
+ * of the new program. If the calling process gets SIGKILLed, rr SIGKILLs the
+ * new rr process, and with it the new program, but as with
+ * SYS_rrcall_detach_teleport, rr doesn't forward other signals sent to it.
+ *
+ * The new program inherits the calling process's file descriptors that
+ * aren't close-on-exec, working directory, umask, resource limits and process
+ * group (so it gets the signals sent to that group, e.g. from the terminal),
+ * but, as with any `rr record`, it starts with the signal mask and signal
+ * dispositions that rr gives the programs it records. `path` is resolved
+ * relative to the calling process (e.g. "/proc/self/exe" works).
+ *
+ * The calling process must be single-threaded and must not share its address
+ * space with another process (e.g. as a vfork() child does).
+ *
+ * Doesn't return if it succeeds. Otherwise it returns -1 with errno set,
+ * having changed nothing, and the calling process stays in the current
+ * recording: EINVAL if arguments 4-6 aren't 0 or the calling process doesn't
+ * meet the requirements above, EFAULT if an argument can't be read, an error
+ * like execve's (e.g. ENOENT, EACCES) if `path` can't be executed, and some
+ * other error if rr couldn't start the new recording. Without rr, it fails
+ * with ENOSYS; callers can then just execve(path, argv, envp).
+ */
+#define SYS_rrcall_split_exec (RR_CALL_BASE + 14)

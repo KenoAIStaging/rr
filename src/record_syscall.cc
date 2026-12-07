@@ -4061,6 +4061,276 @@ static pid_t do_detach_teleport(RecordTask *t)
   return new_tid;
 }
 
+// Reads the NULL-terminated array of strings at `addr` in `t`, as execve()
+// does with argv and envp. Returns 0, or a negative errno.
+template <typename Arch>
+static long read_exec_strings(RecordTask* t,
+                              remote_ptr<typename Arch::unsigned_word> addr,
+                              size_t* total_size, vector<string>* out) {
+  // Like Linux, treat NULL as an empty array.
+  if (addr.is_null()) {
+    return 0;
+  }
+  while (true) {
+    bool ok = true;
+    typename Arch::unsigned_word str = t->read_mem(addr, &ok);
+    if (!ok) {
+      return -EFAULT;
+    }
+    if (!str) {
+      return 0;
+    }
+    out->push_back(t->read_c_str(remote_ptr<char>(str), &ok));
+    if (!ok) {
+      return -EFAULT;
+    }
+    // Way beyond anything execve() accepts.
+    *total_size += out->back().size() + 1;
+    if (*total_size > 64 * 1024 * 1024) {
+      return -E2BIG;
+    }
+    ++addr;
+  }
+}
+
+// Returns `path`, as the execve() of `t` would resolve it, in a form that
+// works outside `t`: relative to t's working directory, and with /proc/self
+// meaning `t`. Returns an empty string, with errno set, on failure.
+static string resolve_tracee_exec_path(RecordTask* t, const string& path) {
+  string proc_dir = "/proc/" + to_string(t->tid);
+  string p;
+  if (path.compare(0, strlen("/proc/self/"), "/proc/self/") == 0) {
+    p = proc_dir + path.substr(strlen("/proc/self"));
+  } else if (path.compare(0, strlen("/proc/thread-self/"),
+                          "/proc/thread-self/") == 0) {
+    p = proc_dir + "/task/" + to_string(t->tid) +
+        path.substr(strlen("/proc/thread-self"));
+  } else if (path[0] != '/') {
+    p = proc_dir + "/cwd/" + path;
+  } else {
+    return path;
+  }
+  // Resolve the magic links in /proc/<tid>, so the path still works when
+  // `t` has gone.
+  char buf[PATH_MAX];
+  if (!realpath(p.c_str(), buf)) {
+    return string();
+  }
+  return buf;
+}
+
+// Copies the state that `p`, which Task::spawn() just created, needs to look
+// like it has inherited from `t` when it execs: file descriptors that aren't
+// close-on-exec, working directory, umask, resource limits and process group.
+// `p` is left with no other file descriptors. Returns 0, or a negative errno.
+static long copy_exec_state(RecordTask* t, Task* p) {
+  // Take t's file descriptors, other than rr's own.
+  vector<pair<int, ScopedFd>> fds;
+  {
+    AutoRemoteSyscalls remote(t);
+    for (int fd : read_all_proc_fds(t->tid)) {
+      if (fd == t->session().tracee_fd_number() ||
+          fd == RR_MAGIC_SAVE_DATA_FD) {
+        continue;
+      }
+      long flags =
+          remote.syscall(syscall_number_for_fcntl(t->arch()), fd, F_GETFD);
+      if (flags < 0 || (flags & FD_CLOEXEC)) {
+        continue;
+      }
+      ScopedFd our_fd = remote.retrieve_fd(fd);
+      if (!our_fd.is_open()) {
+        // `t` closed it, or died.
+        continue;
+      }
+      fds.push_back(make_pair(fd, std::move(our_fd)));
+    }
+  }
+  if (t->is_exiting()) {
+    return -ESRCH;
+  }
+
+  // Resource limits survive exec. Tracees can't raise hard limits beyond
+  // rr's, so setting these normally works.
+  for (int resource = 0; resource < RLIM_NLIMITS; ++resource) {
+    struct rlimit64 limit;
+    if (syscall(SYS_prlimit64, (uintptr_t)t->tid, (uintptr_t)resource,
+                (uintptr_t)NULL, (uintptr_t)&limit) == 0 &&
+        syscall(SYS_prlimit64, (uintptr_t)p->tid, (uintptr_t)resource,
+                (uintptr_t)&limit, (uintptr_t)NULL) != 0) {
+      LOG(warn) << "Can't copy resource limit " << resource << " of "
+                << t->tid << ": " << errno_name(errno);
+    }
+  }
+
+  // `p` is in our process group. Move it to t's, which works unless `t` is
+  // in another session.
+  pid_t pgid = getpgid(t->tid);
+  if (pgid >= 0 && pgid != getpgid(p->tid) && setpgid(p->tid, pgid) != 0) {
+    LOG(warn) << "Can't move " << p->tid << " to process group " << pgid
+              << ": " << errno_name(errno);
+  }
+
+  // Let the new rr pick its own CPU (Task::spawn() bound `p` to ours), and
+  // undo the restrictions Task::spawn() placed on `p`.
+  CPUs::get().restore_initial_affinity(p->tid);
+  p->reenable_cpuid_tsc();
+
+  AutoRemoteSyscalls remote(p);
+  ScopedFd cwd(("/proc/" + to_string(t->tid) + "/cwd").c_str(),
+               O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (!cwd.is_open()) {
+    return -errno;
+  }
+  int child_cwd = remote.infallible_send_fd_if_alive(cwd);
+  if (child_cwd < 0) {
+    return -ESRCH;
+  }
+  long ret = remote.syscall(syscall_number_for_fchdir(p->arch()), child_cwd);
+  remote.infallible_close_syscall_if_alive(child_cwd);
+  if (ret < 0) {
+    return ret;
+  }
+
+  auto umask_field = read_proc_status_fields(t->tid, "Umask");
+  if (umask_field.size() == 1 && !umask_field[0].empty()) {
+    remote.infallible_syscall_if_alive(syscall_number_for_umask(p->arch()),
+                                       strtol(umask_field[0].c_str(), NULL, 8));
+  }
+
+  // Install t's fds in `p`, at the same numbers. Sending them uses the
+  // socket at session().tracee_fd_number(), so install the fd that goes
+  // there (if any) last.
+  int sock_fd = p->session().tracee_fd_number();
+  stable_partition(fds.begin(), fds.end(),
+                   [sock_fd](const pair<int, ScopedFd>& f) {
+                     return f.first != sock_fd;
+                   });
+  set<int> installed;
+  for (auto& f : fds) {
+    int fd = f.first;
+    int child_fd = remote.infallible_send_fd_if_alive(f.second);
+    if (child_fd < 0) {
+      return -ESRCH;
+    }
+    if (child_fd != fd) {
+      remote.infallible_syscall_if_alive(syscall_number_for_dup3(p->arch()),
+                                         child_fd, fd, 0);
+      remote.infallible_close_syscall_if_alive(child_fd);
+    }
+    remote.infallible_syscall_if_alive(syscall_number_for_fcntl(p->arch()), fd,
+                                       F_SETFD, 0);
+    installed.insert(fd);
+  }
+  // Close everything `p` got from rr, the socket last.
+  for (int fd : read_all_proc_fds(p->tid)) {
+    if (!installed.count(fd) && fd != sock_fd) {
+      remote.infallible_close_syscall_if_alive(fd);
+    }
+  }
+  if (!installed.count(sock_fd)) {
+    remote.infallible_close_syscall_if_alive(sock_fd);
+  }
+  return p->is_exiting() ? -ESRCH : 0;
+}
+
+/**
+ * Implements SYS_rrcall_split_exec: starts a new rr process recording
+ * execve(path_addr, argv_addr, envp_addr) by `t` into a new trace. Returns
+ * the new rr process's pid, or a negative errno if that didn't happen, in
+ * which case nothing changed.
+ */
+template <typename Arch>
+static pid_t do_split_exec(RecordTask* t, remote_ptr<char> path_addr,
+                           remote_ptr<typename Arch::unsigned_word> argv_addr,
+                           remote_ptr<typename Arch::unsigned_word> envp_addr) {
+  // The new program would replace the whole process, but we can only
+  // replace this task (and a vfork() parent would wait forever).
+  if (t->thread_group()->task_set().size() != 1 ||
+      t->vm()->task_set().size() != 1) {
+    return -EINVAL;
+  }
+
+  bool ok = true;
+  string path = t->read_c_str(path_addr, &ok);
+  if (!ok) {
+    return -EFAULT;
+  }
+  vector<string> argv, envp;
+  size_t total_size = 0;
+  long ret = read_exec_strings<Arch>(t, argv_addr, &total_size, &argv);
+  if (ret == 0) {
+    ret = read_exec_strings<Arch>(t, envp_addr, &total_size, &envp);
+  }
+  if (ret < 0) {
+    return ret;
+  }
+  if (path.empty()) {
+    return -ENOENT;
+  }
+
+  // Fail like execve() would if `path` can't be executed: the new rr would
+  // only find out once it's too late to tell the caller.
+  string exe = resolve_tracee_exec_path(t, path);
+  struct stat st;
+  if (exe.empty() || stat(exe.c_str(), &st) != 0 ||
+      faccessat(AT_FDCWD, exe.c_str(), X_OK, AT_EACCESS) != 0) {
+    return -errno;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return -EACCES;
+  }
+
+  string rr_exe = rr_exe_path();
+  vector<string> rr_argv = { rr_exe, "record" };
+  const vector<string>& record_args = t->session().split_record_args();
+  rr_argv.insert(rr_argv.end(), record_args.begin(), record_args.end());
+  rr_argv.push_back("--split-from=" + t->session().trace_writer().dir());
+  if (!argv.empty() && !argv[0].empty() && argv[0] != exe) {
+    rr_argv.push_back("--argv0=" + argv[0]);
+  }
+  rr_argv.push_back("--");
+  rr_argv.push_back(exe);
+  if (!argv.empty()) {
+    rr_argv.insert(rr_argv.end(), argv.begin() + 1, argv.end());
+  }
+
+  // Start the new rr in a process of our own, like do_detach_teleport() does,
+  // giving it the state of `t` that survives exec.
+  DiversionSession session(t->session().cpu_binding());
+  ScopedFd error_fd;
+  int tracee_fd_number = t->session().tracee_fd_number();
+  Task* p = Task::spawn(session, error_fd, &session.tracee_socket_fd(),
+                        &session.tracee_socket_receiver_fd(),
+                        &tracee_fd_number, rr_exe, vector<string>(),
+                        vector<string>(), -1);
+  session.on_create(p);
+  session.set_tracee_fd_number(tracee_fd_number);
+  ret = copy_exec_state(t, p);
+  if (ret == 0) {
+    ret = p->spawned_execve(rr_exe, rr_argv, envp);
+    if (ret < 0) {
+      LOG(warn) << "Failed to exec " << rr_exe << " for split: "
+                << errno_name(-ret);
+    }
+  }
+  if (ret < 0) {
+    p->kill();
+    delete p;
+    return ret;
+  }
+
+  pid_t new_tid = p->tid;
+  LOG(debug) << "Split " << t->tid << " into new recording by " << new_tid;
+  // Task::spawn() may have left `p` in a group-stop (see
+  // do_detach_teleport()).
+  ::kill(new_tid, SIGCONT);
+  p->detach();
+  p->did_kill();
+  delete p;
+  return new_tid;
+}
+
 template <typename Arch>
 static Switchable did_emulate_read(int syscallno, RecordTask* t,
                                    const std::vector<FileMonitor::Range>& ranges,
@@ -4231,6 +4501,7 @@ static bool is_tracee_facing_rrcall(int syscallno) {
     case SYS_rrcall_arm_time_slice:
     case SYS_rrcall_freeze_tid:
     case SYS_rrcall_arm_kill:
+    case SYS_rrcall_split_exec:
       return true;
     default:
       return false;
@@ -5948,6 +6219,31 @@ static Switchable rec_prepare_syscall_arch(RecordTask* t,
       t->session().on_proxy_detach(t, new_tid);
       t->rec_tid = new_tid;
 
+      return ALLOW_SWITCH;
+    }
+
+    case SYS_rrcall_split_exec: {
+      Registers r = t->regs();
+      pid_t new_tid = -EINVAL;
+      if (r.arg4() == 0 && r.arg5() == 0 && r.arg6() == 0) {
+        new_tid = do_split_exec<Arch>(
+            t, remote_ptr<char>(r.arg1()),
+            remote_ptr<typename Arch::unsigned_word>(r.arg2()),
+            remote_ptr<typename Arch::unsigned_word>(r.arg3()));
+      }
+      if (new_tid < 0) {
+        LOG(debug) << "rrcall_split_exec failed: " << errno_name(-new_tid);
+        syscall_state.emulate_result((uintptr_t)(intptr_t)new_tid);
+        syscall_state.expect_errno = ENOSYS;
+        return PREVENT_SWITCH;
+      }
+
+      // The new rr is running the new program now. Make `t` the proxy for
+      // it, as for SYS_rrcall_detach_teleport.
+      t->exit_syscall(Arch::arch());
+      t->detached_proxy = true;
+      t->session().on_proxy_detach(t, new_tid);
+      t->rec_tid = new_tid;
       return ALLOW_SWITCH;
     }
 

@@ -1132,6 +1132,15 @@ public:
   void os_exec_stub(SupportedArch arch) {
       os_exec(arch, find_exec_stub(arch));
   }
+  /**
+   * Make this task, which Task::spawn() created and which hasn't exec'd yet,
+   * execve(filename, argv, envp). Returns 0 if the execve succeeded; the task
+   * is then stopped at the execve's exit, in the new program. Otherwise
+   * returns the execve's negative errno, or -ESRCH if the task died.
+   */
+  long spawned_execve(const std::string& filename,
+                      const std::vector<std::string>& argv,
+                      const std::vector<std::string>& envp);
 
   /**
    * Try to make the current task look exactly like some `other` task

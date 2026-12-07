@@ -2624,7 +2624,8 @@ static string lookup_by_path(const string& name) {
     bool force_tsan_active,
     bool intel_pt,
     bool check_outside_mmaps,
-    bool no_preload) {
+    bool no_preload,
+    const string& argv0) {
   TraceeAttentionSet::initialize();
 
   // The syscallbuf library interposes some critical
@@ -2728,8 +2729,15 @@ static string lookup_by_path(const string& name) {
     env.push_back("SYSTEMD_RDRAND=0");
   }
 
+  // `argv0`, if given, replaces argv[0] for the tracee: argv[0] then only
+  // says which program to run.
+  vector<string> tracee_argv = argv;
+  if (!argv0.empty()) {
+    tracee_argv[0] = argv0;
+  }
+
   shr_ptr session(
-      new RecordSession(full_path, argv, env, disable_cpuid_features,
+      new RecordSession(full_path, tracee_argv, env, disable_cpuid_features,
                         syscallbuf, syscallbuf_desched_sig, bind_cpu,
                         output_trace_dir, trace_id, use_audit, unmap_vdso,
                         intel_pt, check_outside_mmaps));
@@ -2751,7 +2759,7 @@ RecordSession::RecordSession(const std::string& exe_path,
                              bool unmap_vdso,
                              bool intel_pt_enabled,
                              bool check_outside_mmaps)
-    : trace_out(argv[0], output_trace_dir, ticks_semantics_),
+    : trace_out(exe_path, output_trace_dir, ticks_semantics_),
       scheduler_(*this),
       trace_id(trace_id),
       disable_cpuid_features_(disable_cpuid_features),

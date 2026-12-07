@@ -369,6 +369,11 @@ std::string real_path(const std::string& path);
 std::string resource_path();
 
 /**
+ * The path of the rr executable that this process is running.
+ */
+std::string rr_exe_path();
+
+/**
  * Get the current time from the preferred monotonic clock in units of
  * seconds, relative to an unspecific point in the past.
  */

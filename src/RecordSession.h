@@ -74,7 +74,8 @@ public:
       bool force_tsan_active = false,
       bool intel_pt = false,
       bool check_outside_mmaps = false,
-      bool no_preload = false);
+      bool no_preload = false,
+      const std::string& argv0 = std::string());
 
   ~RecordSession() override;
 
@@ -103,6 +104,16 @@ public:
   bool check_outside_mmaps() { return check_outside_mmaps_; }
   void set_disable_rrcalls(bool disable) { disable_rrcalls_ = disable; }
   bool disable_rrcalls() const { return disable_rrcalls_; }
+  /**
+   * The `rr record` options that a recording split off from this one with
+   * SYS_rrcall_split_exec gets (see split_record_args() in RecordCommand.cc).
+   */
+  void set_split_record_args(const std::vector<std::string>& args) {
+    split_record_args_ = args;
+  }
+  const std::vector<std::string>& split_record_args() const {
+    return split_record_args_;
+  }
   uint64_t rr_signal_mask() const;
 
   enum RecordStatus {
@@ -322,6 +333,7 @@ private:
   bool unmap_vdso_;
   bool check_outside_mmaps_;
   bool disable_rrcalls_ = false;
+  std::vector<std::string> split_record_args_;
 };
 
 } // namespace rr

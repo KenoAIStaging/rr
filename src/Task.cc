@@ -4707,6 +4707,69 @@ void Task::os_exec(SupportedArch exec_arch, std::string filename)
   }
 }
 
+long Task::spawned_execve(const string& filename, const vector<string>& argv,
+                          const vector<string>& envp) {
+  // The task is still running rr's code, so it has our architecture.
+  ASSERT(this, arch() == NativeArch::arch());
+  typedef NativeArch::unsigned_word word;
+
+  // Lay out the argv and envp arrays, then the strings, in fresh memory.
+  size_t num_words = argv.size() + 1 + envp.size() + 1;
+  size_t size = num_words * sizeof(word) + filename.size() + 1;
+  for (auto& a : argv) {
+    size += a.size() + 1;
+  }
+  for (auto& e : envp) {
+    size += e.size() + 1;
+  }
+  remote_ptr<void> mem;
+  {
+    AutoRemoteSyscalls remote(this);
+    mem = remote.infallible_mmap_syscall_if_alive(
+        remote_ptr<void>(), ceil_page_size(size), PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+  if (mem.is_null()) {
+    return -ESRCH;
+  }
+  vector<word> words;
+  remote_ptr<char> str = (mem + num_words * sizeof(word)).cast<char>();
+  auto add_str = [&](const string& s) -> remote_ptr<char> {
+    remote_ptr<char> p = str;
+    write_bytes_helper(p, s.size() + 1, s.c_str());
+    str += s.size() + 1;
+    return p;
+  };
+  for (auto& a : argv) {
+    words.push_back(add_str(a).as_int());
+  }
+  words.push_back(0);
+  for (auto& e : envp) {
+    words.push_back(add_str(e).as_int());
+  }
+  words.push_back(0);
+  remote_ptr<char> filename_addr = add_str(filename);
+  write_bytes_helper(mem, words.size() * sizeof(word), words.data());
+
+  remote_ptr<word> argv_addr = mem.cast<word>();
+  int syscallno = syscall_number_for_execve(arch());
+  Registers regs = this->regs();
+  regs.set_ip(vm()->traced_syscall_ip());
+  regs.set_syscallno(syscallno);
+  regs.set_original_syscallno(syscallno);
+  regs.set_arg1(filename_addr);
+  regs.set_arg2(argv_addr);
+  regs.set_arg3(argv_addr + argv.size() + 1);
+  set_regs(regs);
+
+  LOG(debug) << "Beginning execve of " << filename << " in " << tid;
+  if (!enter_syscall(arch(), true) ||
+      !__ptrace_cont(this, RESUME_SYSCALL, arch(), syscallno)) {
+    return -ESRCH;
+  }
+  return this->regs().syscall_result_signed();
+}
+
 void Task::apply_syscall_entry_regs()
 {
   if (arch() == aarch64) {

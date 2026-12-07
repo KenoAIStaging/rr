@@ -1,0 +1,24 @@
+source `dirname $0`/util.sh
+
+record $TESTNAME
+replay
+# The latest-trace link still points at the outer recording, which has the
+# parent's output but not the output of the program running in the
+# recording split off from it.
+if ! just_check_record EXIT-SUCCESS || ! just_check_replay_err; then
+  exit
+fi
+if ! grep -q EXIT-SUCCESS replay.out || grep -q INNER-SUCCESS replay.out; then
+  failed ": unexpected output from replaying the outer recording:"
+  cat replay.out
+  exit
+fi
+
+# The split-off recording is next to the outer recording.
+inner=$workdir/$TESTNAME-$nonce-1
+if [[ ! -d $inner ]]; then
+  failed ": split-off recording $inner not found"
+  exit
+fi
+replay $inner
+check_replay_token INNER-SUCCESS

@@ -215,6 +215,14 @@ struct RecordFlags {
      RRCALL_KILL_BEFORE_INITIAL_EXEC. */
   int kill_before_initial_exec = 0;
 
+  /* If nonempty, this recording was split off from the recording in this
+     trace directory (see SYS_rrcall_split_exec): save the trace next to it,
+     and don't update the latest-trace link. */
+  string split_from;
+
+  /* If nonempty, the tracee's argv[0], instead of the program's name. */
+  string argv0;
+
   RecordFlags()
       : max_ticks(Scheduler::DEFAULT_MAX_TICKS),
         ignore_sig(0),
@@ -308,6 +316,9 @@ static bool parse_record_arg(vector<string>& args, RecordFlags& flags) {
     { 23, "disable-rrcalls", NO_PARAMETER },
     // For testing only, so not in the help text.
     { 22, "kill-before-initial-exec", HAS_PARAMETER },
+    // For rr's own use (see SYS_rrcall_split_exec), so not in the help text.
+    { 24, "split-from", HAS_PARAMETER },
+    { 25, "argv0", HAS_PARAMETER },
     { 'c', "num-cpu-ticks", HAS_PARAMETER },
     { 'h', "chaos", NO_PARAMETER },
     { 'i', "ignore-signal", HAS_PARAMETER },
@@ -545,6 +556,12 @@ static bool parse_record_arg(vector<string>& args, RecordFlags& flags) {
       }
       flags.kill_before_initial_exec = opt.int_value;
       break;
+    case 24:
+      flags.split_from = opt.value;
+      break;
+    case 25:
+      flags.argv0 = opt.value;
+      break;
     case 's':
       flags.always_switch = true;
       break;
@@ -739,6 +756,162 @@ static void* repeat_SIGTERM(__attribute__((unused)) void* p) {
   }
 }
 
+static string hex_str(uint32_t v) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "0x%x", v);
+  return buf;
+}
+
+/**
+ * The `rr record` options for a recording split off from this one with
+ * SYS_rrcall_split_exec, so that rr records it the way it records this one.
+ */
+static vector<string> split_record_args(const RecordFlags& flags) {
+  vector<string> args;
+
+  const Flags& global = Flags::get();
+  if (global.disable_cpuid_faulting) {
+    args.push_back("--disable-cpuid-faulting");
+  }
+  if (global.disable_ptrace_exit_events) {
+    args.push_back("--disable-ptrace-exit-events");
+  }
+  if (!global.resource_path.empty()) {
+    args.push_back("--resource-path=" + global.resource_path);
+  }
+  if (global.non_interactive) {
+    args.push_back("--non-interactive");
+  }
+  if (global.structured_errors) {
+    args.push_back("--structured-errors");
+  }
+  if (!global.forced_uarch.empty()) {
+    args.push_back("--microarch=" + global.forced_uarch);
+  }
+  if (global.checksum == Flags::CHECKSUM_SYSCALL) {
+    args.push_back("--checksum=on-syscalls");
+  } else if (global.checksum == Flags::CHECKSUM_ALL) {
+    args.push_back("--checksum=on-all-events");
+  }
+  if (global.fatal_errors_and_warnings) {
+    args.push_back("--fatal-errors");
+  }
+  if (global.force_things) {
+    args.push_back("--force-things");
+  }
+  if (global.check_cached_mmaps) {
+    args.push_back("--check-cached-mmaps");
+  }
+  if (global.mark_stdio) {
+    args.push_back("--mark-stdio");
+  }
+  if (global.suppress_environment_warnings) {
+    args.push_back("--suppress-environment-warnings");
+  }
+
+  // Not passed on: --env (the tracee passes the environment it wants),
+  // --output-trace-dir, --print-trace-dir and --trace-id (they're about this
+  // trace), --nested (the new rr isn't running under rr), --setuid-sudo,
+  // --scarce-fds, --disable-rrcalls (a tracee can't split then) and
+  // --kill-before-initial-exec.
+  if (flags.max_ticks != Scheduler::DEFAULT_MAX_TICKS) {
+    args.push_back("--num-cpu-ticks=" + to_string(flags.max_ticks));
+  }
+  if (flags.ignore_sig) {
+    args.push_back("--ignore-signal=" + to_string(flags.ignore_sig));
+  }
+  if (flags.continue_through_sig) {
+    args.push_back("--continue-through-signal=" +
+                   to_string(flags.continue_through_sig));
+  }
+  if (flags.use_syscall_buffer == RecordSession::DISABLE_SYSCALL_BUF) {
+    args.push_back("--no-syscall-buffer");
+  }
+  if (flags.syscall_buffer_size) {
+    args.push_back("--syscall-buffer-size=" +
+                   to_string(flags.syscall_buffer_size / 1024));
+  }
+  const DisableCPUIDFeatures& features = flags.disable_cpuid_features;
+  if (features.features_ecx || features.features_edx) {
+    args.push_back("--disable-cpuid-features=" +
+                   hex_str(features.features_ecx) + "," +
+                   hex_str(features.features_edx));
+  }
+  if (features.extended_features_ebx || features.extended_features_ecx ||
+      features.extended_features_edx) {
+    args.push_back("--disable-cpuid-features-ext=" +
+                   hex_str(features.extended_features_ebx) + "," +
+                   hex_str(features.extended_features_ecx) + "," +
+                   hex_str(features.extended_features_edx));
+  }
+  if (features.xsave_features_eax) {
+    args.push_back("--disable-cpuid-features-xsave=" +
+                   hex_str(features.xsave_features_eax));
+  }
+  if (!flags.use_file_cloning) {
+    args.push_back("--no-file-cloning");
+  }
+  if (!flags.use_read_cloning) {
+    args.push_back("--no-read-cloning");
+  }
+  switch (flags.bind_cpu.mode) {
+    case BindCPU::ANY:
+      args.push_back("--bind-to-cpu=any");
+      break;
+    case BindCPU::PREFER_PERF_CORE:
+      // The default.
+      break;
+    case BindCPU::SPECIFIED_CORE:
+      args.push_back("--bind-to-cpu=" +
+                     to_string(flags.bind_cpu.specified_core));
+      break;
+    case BindCPU::UNBOUND:
+      args.push_back("--cpu-unbound");
+      break;
+  }
+  if (flags.always_switch) {
+    args.push_back("--always-switch");
+  }
+  if (flags.chaos) {
+    args.push_back("--chaos");
+  }
+  if (flags.num_cores) {
+    args.push_back("--num-cores=" + to_string(flags.num_cores));
+  }
+  if (flags.wait_for_all) {
+    args.push_back("--wait");
+  }
+  if (flags.copy_preload_src) {
+    args.push_back("--copy-preload-src");
+  }
+  if (flags.syscallbuf_desched_sig != SYSCALLBUF_DEFAULT_DESCHED_SIGNAL) {
+    args.push_back("--syscall-buffer-sig=" +
+                   to_string(flags.syscallbuf_desched_sig));
+  }
+  if (flags.stap_sdt) {
+    args.push_back("--stap-sdt");
+  }
+  if (flags.unmap_vdso) {
+    args.push_back("--unmap-vdso");
+  }
+  if (flags.asan) {
+    args.push_back("--asan");
+  }
+  if (flags.tsan) {
+    args.push_back("--tsan");
+  }
+  if (flags.intel_pt) {
+    args.push_back("--intel-pt");
+  }
+  if (flags.check_outside_mmaps) {
+    args.push_back("--check-outside-mmaps");
+  }
+  if (flags.no_preload) {
+    args.push_back("--no-preload");
+  }
+  return args;
+}
+
 static WaitStatus record(const vector<string>& args, const RecordFlags& flags) {
   LOG(info) << "Start recording...";
 
@@ -747,8 +920,9 @@ static WaitStatus record(const vector<string>& args, const RecordFlags& flags) {
       flags.use_syscall_buffer, flags.syscallbuf_desched_sig, flags.bind_cpu,
       flags.output_trace_dir, flags.trace_id.get(), flags.stap_sdt,
       flags.unmap_vdso, flags.asan, flags.tsan, flags.intel_pt,
-      flags.check_outside_mmaps, flags.no_preload);
+      flags.check_outside_mmaps, flags.no_preload, flags.argv0);
   setup_session_from_flags(*session, flags);
+  session->set_split_record_args(split_record_args(flags));
 
   static_session = session.get();
 
@@ -775,8 +949,11 @@ static WaitStatus record(const vector<string>& args, const RecordFlags& flags) {
   do {
     bool done_initial_exec = session->done_initial_exec();
     step_result = session->record_step();
-    // Only create latest-trace symlink if --output-trace-dir is not being used
-    if (!done_initial_exec && session->done_initial_exec() && flags.output_trace_dir.empty()) {
+    // Only create latest-trace symlink if --output-trace-dir is not being used,
+    // and this isn't a recording split off from another one (that one is the
+    // recording the user asked for).
+    if (!done_initial_exec && session->done_initial_exec() &&
+        flags.output_trace_dir.empty() && flags.split_from.empty()) {
       session->trace_writer().make_latest_trace();
     }
     if (term_requested) {
@@ -952,6 +1129,14 @@ int RecordCommand::run(vector<string>& args) {
   }
 
   assert_prerequisites(flags.use_syscall_buffer);
+
+  if (!flags.split_from.empty()) {
+    // Save the trace next to the one this recording was split off from.
+    size_t slash = flags.split_from.find_last_of('/');
+    set_trace_save_dir(slash == string::npos ? string(".")
+                       : slash == 0 ? string("/")
+                       : flags.split_from.substr(0, slash));
+  }
 
   if (flags.setuid_sudo) {
     if (geteuid() != 0 || getenv("SUDO_UID") == NULL) {

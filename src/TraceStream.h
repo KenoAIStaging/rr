@@ -599,7 +599,17 @@ private:
   int quirks_;
 };
 
+/**
+ * The directory where rr saves new traces by default: $_RR_TRACE_DIR, or the
+ * default trace directory, unless set_trace_save_dir() overrode it.
+ */
 std::string trace_save_dir();
+/**
+ * Make trace_save_dir() return `dir` from now on in this rr process, whatever
+ * $_RR_TRACE_DIR says. Unlike setting $_RR_TRACE_DIR, this doesn't change the
+ * environment that tracees get.
+ */
+void set_trace_save_dir(const std::string& dir);
 std::string resolve_trace_name(const std::string& trace_name);
 std::string latest_trace_symlink();
 
